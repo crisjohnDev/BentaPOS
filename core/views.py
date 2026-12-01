@@ -1,4 +1,5 @@
 import io
+from openpyxl.drawing.image import Image as XLImage
 from django.http import HttpResponse
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -34,7 +35,7 @@ import json
 from django.db import models, transaction
 from django.http import JsonResponse
 from django.views.decorators.http import require_POST
-
+from io import BytesIO
 
 def is_superuser(user):
     return user.is_authenticated and user.is_superuser
@@ -6655,6 +6656,8 @@ def void_transaction(request, sale_id):
 
 
 
+
+
 def export_transactions_excel(request):
 
     # =====================================================
@@ -6743,6 +6746,9 @@ def export_transactions_excel(request):
         "Inventory Movements"
     )
 
+    # Keep image streams alive until workbook is saved.
+    image_streams = []
+
     # =====================================================
     # 4. EXCEL FORMATTING
     # =====================================================
@@ -6816,6 +6822,77 @@ def export_transactions_excel(request):
         return value
 
     # =====================================================
+    # 4.1 ADD PRODUCT IMAGE TO EXCEL
+    # =====================================================
+
+    def add_product_image(sheet, product, row, column):
+
+        if not product.image:
+            return
+
+        try:
+
+            with product.image.open("rb") as image_file:
+
+                image_data = image_file.read()
+
+            image_stream = BytesIO(image_data)
+
+            # Keep stream alive until workbook is saved.
+            image_streams.append(image_stream)
+
+            excel_image = XLImage(image_stream)
+
+            # Maximum image dimensions.
+            max_width = 100
+            max_height = 75
+
+            original_width = excel_image.width
+            original_height = excel_image.height
+
+            if not original_width or not original_height:
+                return
+
+            # Preserve original image ratio.
+            ratio = min(
+                max_width / original_width,
+                max_height / original_height
+            )
+
+            excel_image.width = int(
+                original_width * ratio
+            )
+
+            excel_image.height = int(
+                original_height * ratio
+            )
+
+            # Adjust Excel row height.
+            sheet.row_dimensions[row].height = 65
+
+            # Adjust image column width.
+            column_letter = get_column_letter(column)
+
+            sheet.column_dimensions[
+                column_letter
+            ].width = 18
+
+            # Center image inside the cell.
+            excel_image.anchor = (
+                f"{column_letter}{row}"
+            )
+
+            # Embed image.
+            sheet.add_image(excel_image)
+
+        except Exception as e:
+
+            print(
+                f"Unable to export product image "
+                f"for product {product.id}: {e}"
+            )
+
+    # =====================================================
     # 5. SALES TRANSACTIONS SHEET
     # =====================================================
 
@@ -6861,6 +6938,27 @@ def export_transactions_excel(request):
             else "Walk-in Customer"
         )
 
+        # Safely retrieve discount description.
+        discount_description = getattr(
+            sale,
+            "discount_description",
+            None
+        )
+
+        if not discount_description and sale.discount_class:
+            discount_description = getattr(
+                sale.discount_class,
+                "description",
+                ""
+            )
+
+        # Safely retrieve change.
+        change_amount = getattr(
+            sale,
+            "change",
+            0
+        ) or 0
+
         ws_sales.append([
             sale.id,
             sale.sale_number or "N/A",
@@ -6877,14 +6975,14 @@ def export_transactions_excel(request):
                 if sale.client else "",
             sale.discount_class.code
                 if sale.discount_class else "",
-            sale.discount or "",
-            float(sale.subtotal),
-            float(sale.discount_percent),
-            float(sale.discount_amount),
-            float(sale.total),
-            float(sale.payment),
-            float(sale.change),
-            float(sale.amount_due),
+            discount_description or "",
+            float(sale.subtotal or 0),
+            float(sale.discount_percent or 0),
+            float(sale.discount_amount or 0),
+            float(sale.total or 0),
+            float(sale.payment or 0),
+            float(change_amount),
+            float(sale.amount_due or 0),
             sale.get_payment_status_display(),
             sale.notes or "",
         ])
@@ -6910,6 +7008,7 @@ def export_transactions_excel(request):
         "Current Product Price",
         "Current Stock",
         "Current Stock Value",
+        "Product Image",
     ])
 
     for sale in sales:
@@ -6927,15 +7026,24 @@ def export_transactions_excel(request):
                 product.category,
                 product.description or "",
                 item.quantity,
-                float(item.price),
-                float(item.subtotal),
-                float(item.discount_percent),
-                float(item.discount_amount),
-                float(item.total),
-                float(product.price),
+                float(item.price or 0),
+                float(item.subtotal or 0),
+                float(item.discount_percent or 0),
+                float(item.discount_amount or 0),
+                float(item.total or 0),
+                float(product.price or 0),
                 product.qty,
-                float(product.stock_value),
+                float(product.stock_value or 0),
+                "",
             ])
+
+            # Add product image in column Q.
+            add_product_image(
+                ws_items,
+                product,
+                ws_items.max_row,
+                17
+            )
 
     # =====================================================
     # 7. PRODUCT INVENTORY SHEET
@@ -6953,6 +7061,7 @@ def export_transactions_excel(request):
         "Stock Status",
         "Created At",
         "Updated At",
+        "Product Image",
     ])
 
     products = Product.objects.all().order_by(
@@ -6966,14 +7075,23 @@ def export_transactions_excel(request):
             product.product_model,
             product.category,
             product.description or "",
-            float(product.price),
+            float(product.price or 0),
             product.qty,
             product.low_stock_threshold,
-            float(product.stock_value),
+            float(product.stock_value or 0),
             product.stock_status_display,
             excel_datetime(product.created_at),
             excel_datetime(product.updated_at),
+            "",
         ])
+
+        # Add product image in column L.
+        add_product_image(
+            ws_products,
+            product,
+            ws_products.max_row,
+            12
+        )
 
     # =====================================================
     # 8. INVENTORY MOVEMENTS SHEET
@@ -7036,6 +7154,10 @@ def export_transactions_excel(request):
     workbook.save(output)
 
     output.seek(0)
+
+    # Release image streams after workbook is saved.
+    for image_stream in image_streams:
+        image_stream.close()
 
     filename = (
         f"BentaPOS_Complete_Export_"
